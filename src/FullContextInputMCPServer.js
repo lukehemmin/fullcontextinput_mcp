@@ -26,16 +26,16 @@ import { SafetyTools } from './tools/SafetyTools.js';
  * 모든 기능을 통합하고 MCP 프로토콜을 처리
  */
 export class FullContextInputMCPServer {
-  constructor() {
+  constructor(options = {}) {
     // 베이스 서버 초기화
-    this.baseServer = new BaseServer('fullcontextinput_mcp', '1.2.0');
+    this.baseServer = new BaseServer('fullcontextinput_mcp', '1.2.5', options.rootDir || null);
     
     // 핸들러 초기화
     this.fileHandler = new FileHandler(this.baseServer);
     this.directoryHandler = new DirectoryHandler(this.baseServer);
     this.analysisHandler = new AnalysisHandler(this.baseServer);
-    this.writeHandler = new WriteHandler(this.baseServer);
     this.safetyHandler = new SafetyHandler(this.baseServer);
+    this.writeHandler = new WriteHandler(this.baseServer, this.safetyHandler);
 
     // 서버 설정
     this.setupHandlers();
@@ -57,7 +57,8 @@ export class FullContextInputMCPServer {
 
     // 도구 실행 요청 처리
     this.baseServer.getServer().setRequestHandler(CallToolRequestSchema, async (request) => {
-      const { name, arguments: args } = request.params;
+      const { name, arguments: rawArgs } = request.params;
+      const args = rawArgs || {};
 
       try {
         switch (name) {
@@ -118,7 +119,7 @@ export class FullContextInputMCPServer {
 
           // 파일 찾기
           case 'find_files':
-            return await this.analysisHandler.findFiles(args.pattern, args.workspace_path);
+            return this.formatJsonResult(await this.analysisHandler.findFiles(args.pattern, args.workspace_path));
 
           // 파일 쓰기 관련 도구들
           case 'write_file_complete':
@@ -137,53 +138,67 @@ export class FullContextInputMCPServer {
               args.backup !== false
             );
 
+          case 'append_to_file':
+            return await this.writeHandler.appendToFile(
+              args.file_path,
+              args.content,
+              args.encoding || 'utf8'
+            );
+
+          case 'delete_lines':
+            return await this.writeHandler.deleteLines(
+              args.file_path,
+              args.start_line,
+              args.end_line
+            );
+
           // AI 안전 도구들
           case 'create_safety_backup':
-            return await this.safetyHandler.createSafetyBackup(
+            return this.formatSafetyResult(await this.safetyHandler.createSafetyBackup(
               args.file_path,
               args.reason
-            );
+            ));
             
           case 'restore_from_backup':
-            return await this.safetyHandler.restoreFromBackup(
+            return this.formatSafetyResult(await this.safetyHandler.restoreFromBackup(
               args.file_path,
               args.backup_path
-            );
+            ));
             
           case 'analyze_code_changes':
-            return await this.safetyHandler.analyzeCodeChanges(
+            return this.formatSafetyResult(await this.safetyHandler.analyzeCodeChanges(
               args.original_content,
               args.new_content,
               args.file_path
-            );
+            ));
             
           case 'validate_code_integrity':
-            return await this.safetyHandler.validateCodeIntegrity(
+            return this.formatSafetyResult(await this.safetyHandler.validateCodeIntegrity(
               args.code_content,
               args.file_path,
-              args.check_completeness
-            );
+              args.check_completeness !== false
+            ));
             
           case 'suggest_safe_edit_strategy':
-            return await this.safetyHandler.suggestSafeEditStrategy(
+            return this.formatSafetyResult(await this.safetyHandler.suggestSafeEditStrategy(
               args.file_path,
               args.edit_intention,
               args.target_lines
-            );
+            ));
             
           case 'get_ai_safety_guidelines':
-            return await this.safetyHandler.getAISafetyGuidelines(
+            return this.formatSafetyResult(await this.safetyHandler.getAISafetyGuidelines(
               args.operation_type,
               args.file_path,
               args.complexity_level
-            );
+            ));
             
           case 'check_prerequisites':
-            return await this.safetyHandler.checkPrerequisites(
+            return this.formatSafetyResult(await this.safetyHandler.checkPrerequisites(
               args.file_path,
               args.understanding_summary,
               args.proposed_changes
-            );
+            ));
           
           default:
             throw new Error(`알 수 없는 도구: ${name}`);
@@ -214,6 +229,35 @@ export class FullContextInputMCPServer {
   }
 
   /**
+   * 일반 데이터를 MCP CallToolResult 형식으로 변환
+   */
+  formatJsonResult(result) {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(result, null, 2)
+        }
+      ]
+    };
+  }
+
+  /**
+   * 안전 핸들러 결과를 MCP CallToolResult 형식으로 변환
+   */
+  formatSafetyResult(result) {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(result, null, 2)
+        }
+      ],
+      isError: Boolean(result && result.success === false)
+    };
+  }
+
+  /**
    * 서버 시작
    */
   async run() {
@@ -235,7 +279,8 @@ export class FullContextInputMCPServer {
       file: this.fileHandler,
       directory: this.directoryHandler,
       analysis: this.analysisHandler,
-      write: this.writeHandler
+      write: this.writeHandler,
+      safety: this.safetyHandler
     };
   }
 }

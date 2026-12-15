@@ -25,7 +25,9 @@ export class ToolDefinitions {
 
       // 쓰기 관련 도구들
       ToolDefinitions.getWriteFileCompleteTool(),
-      ToolDefinitions.getWriteFileDiffTool()
+      ToolDefinitions.getWriteFileDiffTool(),
+      ToolDefinitions.getAppendToFileTool(),
+      ToolDefinitions.getDeleteLinesTool()
     ];
   }
 
@@ -379,6 +381,63 @@ export class ToolDefinitions {
           }
         },
         required: ['file_path', 'start_line', 'end_line', 'new_content']
+      }
+    };
+  }
+
+  /**
+   * 파일에 내용 추가 도구
+   */
+  static getAppendToFileTool() {
+    return {
+      name: 'append_to_file',
+      description: '파일 끝에 새로운 내용을 추가합니다. 파일이 없으면 새로 생성합니다.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          file_path: {
+            type: 'string',
+            description: '내용을 추가할 파일의 경로'
+          },
+          content: {
+            type: 'string',
+            description: '파일 끝에 추가할 내용'
+          },
+          encoding: {
+            type: 'string',
+            description: '파일 인코딩 (기본값: utf8)',
+            default: 'utf8'
+          }
+        },
+        required: ['file_path', 'content']
+      }
+    };
+  }
+
+  /**
+   * 파일 라인 삭제 도구
+   */
+  static getDeleteLinesTool() {
+    return {
+      name: 'delete_lines',
+      description: '파일에서 지정된 라인 범위를 삭제합니다. 삭제 전 자동 백업이 생성됩니다.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          file_path: {
+            type: 'string',
+            description: '라인을 삭제할 파일의 경로'
+          },
+          start_line: {
+            type: 'integer',
+            description: '삭제할 시작 라인 번호 (1부터 시작)'
+          },
+          end_line: {
+            type: 'integer',
+            description: '삭제할 끝 라인 번호 (inclusive)'
+          }
+        },
+        required: ['file_path', 'start_line', 'end_line']
       }
     };
   }

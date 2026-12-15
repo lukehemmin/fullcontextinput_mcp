@@ -136,8 +136,8 @@ export class CodeValidator {
     
     // JavaScript/TypeScript 기본 검사
     if (['js', 'ts', 'jsx', 'tsx'].includes(ext)) {
-      // 괄호 매칭 검사
-      const brackets = CodeValidator.checkBracketMatching(content);
+      // 괄호 매칭 검사 (jsx/tsx는 JSX 텍스트 노드 내부를 무시)
+      const brackets = CodeValidator.checkBracketMatching(content, { jsx: ext === 'jsx' || ext === 'tsx' });
       if (!brackets.isValid) {
         result.isValid = false;
         result.errors.push(`❌ 괄호 매칭 오류: ${brackets.error}`);
@@ -171,10 +171,7 @@ export class CodeValidator {
     }
 
     // 2. 중단된 코드 라인 감지
-    const lines = content.split('\n');
-    const lastLine = lines[lines.length - 1].trim();
-    
-    if (lastLine.endsWith('...') || lastLine.includes('<truncated')) {
+    if (CodeValidator.looksTruncated(content)) {
       result.isComplete = false;
       result.issues.push('⚠️ 코드가 중간에 잘린 것 같습니다.');
     }
@@ -231,32 +228,346 @@ export class CodeValidator {
     return result;
   }
 
+  /**
+   * 코드가 중간에 잘린 것으로 보이는지 확인
+   * 스프레드 연산자(...) 등 정상적인 코드와 구분하기 위해 마지막 줄/명시적 마커만 검사
+   */
+  static looksTruncated(content) {
+    if (typeof content !== 'string') return false;
+    const trimmed = content.trimEnd();
+    if (!trimmed) return false;
+
+    // 명시적인 잘림 마커
+    if (/<truncated\b|\[truncated\]/i.test(trimmed)) {
+      return true;
+    }
+
+    const lines = trimmed.split('\n');
+    const lastLine = lines[lines.length - 1].trim();
+    // 마지막 줄이 말줄임표로 끝나는 경우 (주석 제외하지 않음)
+    return lastLine.endsWith('...') || lastLine.endsWith('…') || /^\/\/\s*\.\.\./.test(lastLine);
+  }
+
   // 헬퍼 메서드들
-  static checkBracketMatching(content) {
+  /**
+   * 괄호 매칭 검사 (문자열/주석/템플릿 리터럴/정규식 리터럴 내부는 무시)
+   */
+  static checkBracketMatching(content, options = {}) {
+    const jsxEnabled = Boolean(options.jsx);
     const brackets = { '(': ')', '[': ']', '{': '}' };
-    const stack = [];
-    
-    for (let i = 0; i < content.length; i++) {
-      const char = content[i];
-      
-      if (char in brackets) {
-        stack.push({ char, pos: i });
-      } else if (Object.values(brackets).includes(char)) {
-        if (stack.length === 0) {
-          return { isValid: false, error: `위치 ${i}에서 열린 괄호 없이 닫힌 괄호 발견` };
+    const closing = new Set([')', ']', '}']);
+    const n = content.length;
+
+    const regexKeywords = new Set([
+      'return', 'typeof', 'instanceof', 'case', 'in', 'of', 'delete',
+      'void', 'throw', 'new', 'yield', 'await', 'else', 'do'
+    ]);
+    const regexAllowedAfterChar = new Set([
+      '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '^', '~', '<', '>'
+    ]);
+    const jsxAllowedAfterChar = new Set([
+      '(', ',', '=', ':', '[', '{', '}', ';', '?', '!', '&', '|', '>'
+    ]);
+    const jsxAllowedAfterWord = new Set([
+      'return', 'case', 'default', 'else', 'do', 'yield', 'await'
+    ]);
+
+    const fail = (message) => ({
+      next: -1,
+      error: { isValid: false, error: message }
+    });
+
+    // 문자열 스킵: i는 여는 따옴표 위치
+    const skipQuoted = (i, quote) => {
+      const start = i;
+      i++;
+      while (i < n) {
+        const c = content[i];
+        if (c === '\\') { i += 2; continue; }
+        if (c === quote) return { next: i + 1, error: null };
+        if (c === '\n' || c === '\r') {
+          return fail(`위치 ${start}에서 시작한 문자열이 닫히지 않음`);
         }
-        
-        const last = stack.pop();
-        if (brackets[last.char] !== char) {
-          return { isValid: false, error: `위치 ${i}에서 괄호 불일치: '${last.char}' vs '${char}'` };
+        i++;
+      }
+      return fail(`위치 ${start}에서 시작한 문자열이 닫히지 않음`);
+    };
+
+    // 정규식 리터럴 스킵: 같은 줄 안에서 닫히는 경우만, 아니면 -1
+    const skipRegex = (i) => {
+      let j = i + 1;
+      let inClass = false;
+      while (j < n) {
+        const c = content[j];
+        if (c === '\n' || c === '\r') return -1;
+        if (c === '\\') { j += 2; continue; }
+        if (c === '[') { inClass = true; j++; continue; }
+        if (c === ']') { inClass = false; j++; continue; }
+        if (c === '/' && !inClass) {
+          j++;
+          while (j < n && /[a-z]/i.test(content[j])) j++;
+          return j;
+        }
+        j++;
+      }
+      return -1;
+    };
+
+    // JSX 태그 파싱 (start는 '<' 위치)
+    // 반환: { next, closing, selfClosing, error } 또는 null(JSX 아님)
+    function parseTag(start) {
+      let i = start + 1;
+      if (i >= n) return null;
+
+      // 프래그먼트 <>
+      if (content[i] === '>') {
+        return { closing: false, selfClosing: false, next: i + 1 };
+      }
+
+      // 닫는 태그 </>
+      if (content[i] === '/') {
+        i++;
+        if (content[i] === '>') {
+          return { closing: true, selfClosing: false, next: i + 1 };
+        }
+        const nameMatch = /^[A-Za-z_$][\w$.:-]*/.exec(content.slice(i));
+        if (!nameMatch) return null;
+        i += nameMatch[0].length;
+        while (i < n && /\s/.test(content[i])) i++;
+        if (content[i] !== '>') return null;
+        return { closing: true, selfClosing: false, next: i + 1 };
+      }
+
+      const nameMatch = /^[A-Za-z_$][\w$.:-]*/.exec(content.slice(i));
+      if (!nameMatch) return null;
+      i += nameMatch[0].length;
+
+      // 속성 파싱
+      while (i < n) {
+        const ch = content[i];
+        if (/\s/.test(ch)) { i++; continue; }
+        if (ch === '>') {
+          return { closing: false, selfClosing: false, next: i + 1 };
+        }
+        if (ch === '/' && content[i + 1] === '>') {
+          return { closing: false, selfClosing: true, next: i + 2 };
+        }
+        if (ch === '{') {
+          // 스프레드 속성 {...props}
+          const res = scanCode(i + 1, true);
+          if (res.error) return res;
+          i = res.next;
+          continue;
+        }
+        const attrMatch = /^[A-Za-z_$][\w$:-]*/.exec(content.slice(i));
+        if (!attrMatch) return null;
+        i += attrMatch[0].length;
+        while (i < n && /\s/.test(content[i])) i++;
+        if (content[i] === '=') {
+          i++;
+          while (i < n && /\s/.test(content[i])) i++;
+          const v = content[i];
+          if (v === '"' || v === "'") {
+            const res = skipQuoted(i, v);
+            if (res.error) return res;
+            i = res.next;
+          } else if (v === '{') {
+            const res = scanCode(i + 1, true);
+            if (res.error) return res;
+            i = res.next;
+          } else {
+            return null;
+          }
         }
       }
+      return null;
     }
-    
-    if (stack.length > 0) {
-      return { isValid: false, error: `${stack.length}개의 괄호가 닫히지 않음` };
+
+    // JSX 요소 파싱 (텍스트 노드 내부의 괄호 등은 무시)
+    function parseJsxElement(start) {
+      const open = parseTag(start);
+      if (!open) return null;
+      if (open.error) return open;
+      if (open.closing) return null;
+      if (open.selfClosing) return { next: open.next, error: null };
+
+      let i = open.next;
+      while (i < n) {
+        const ch = content[i];
+        if (ch === '{') {
+          // JSX 표현식 {...}
+          const res = scanCode(i + 1, true);
+          if (res.error) return res;
+          i = res.next;
+          continue;
+        }
+        if (ch === '<') {
+          if (content[i + 1] === '/') {
+            const close = parseTag(i);
+            if (!close) return null;
+            if (close.error) return close;
+            return { next: close.next, error: null };
+          }
+          const child = parseJsxElement(i);
+          if (child && child.error) return child;
+          if (child) { i = child.next; continue; }
+          // JSX로 파싱되지 않으면 일반 텍스트로 간주
+          i++;
+          continue;
+        }
+        i++;
+      }
+      // 닫히지 않음 → JSX가 아닌 것으로 처리
+      return null;
     }
-    
+
+    // 코드 영역 스캔
+    // stopOnBrace=true면 대응하는 '}'를 만나면 그 다음 인덱스를 반환
+    function scanCode(start, stopOnBrace) {
+      const stack = [];
+      let i = start;
+      let lastChar = '';
+      let lastWord = '';
+
+      const canStartRegex = () => {
+        if (!lastChar) return true;
+        if (regexAllowedAfterChar.has(lastChar)) return true;
+        return regexKeywords.has(lastWord);
+      };
+
+      const canStartJsx = () => {
+        if (!lastChar) return true;
+        if (jsxAllowedAfterChar.has(lastChar)) return true;
+        return jsxAllowedAfterWord.has(lastWord);
+      };
+
+      while (i < n) {
+        const char = content[i];
+
+        // 한 줄 주석
+        if (char === '/' && content[i + 1] === '/') {
+          i += 2;
+          while (i < n && content[i] !== '\n') i++;
+          continue;
+        }
+        // 블록 주석
+        if (char === '/' && content[i + 1] === '*') {
+          const end = content.indexOf('*/', i + 2);
+          if (end === -1) return fail(`위치 ${i}에서 시작한 블록 주석이 닫히지 않음`);
+          i = end + 2;
+          continue;
+        }
+        // 정규식 리터럴
+        if (char === '/' && canStartRegex()) {
+          const next = skipRegex(i);
+          if (next !== -1) {
+            i = next;
+            lastChar = '/';
+            lastWord = '';
+            continue;
+          }
+        }
+        // 문자열
+        if (char === '"' || char === "'") {
+          const res = skipQuoted(i, char);
+          if (res.error) return res;
+          i = res.next;
+          lastChar = char;
+          lastWord = '';
+          continue;
+        }
+        // 템플릿 리터럴
+        if (char === '`') {
+          const templateStart = i;
+          i++;
+          let closed = false;
+          while (i < n) {
+            if (content[i] === '\\') { i += 2; continue; }
+            if (content[i] === '`') { i++; closed = true; break; }
+            if (content[i] === '$' && content[i + 1] === '{') {
+              const res = scanCode(i + 2, true);
+              if (res.error) return res;
+              i = res.next;
+              continue;
+            }
+            i++;
+          }
+          if (!closed) return fail(`위치 ${templateStart}에서 시작한 템플릿 문자열이 닫히지 않음`);
+          lastChar = '`';
+          lastWord = '';
+          continue;
+        }
+        // JSX 요소 (jsx/tsx 파일에 한해)
+        if (jsxEnabled && char === '<' && canStartJsx()) {
+          const nextChar = content[i + 1] || '';
+          if (nextChar === '/' || nextChar === '>' || /[A-Za-z_$]/.test(nextChar)) {
+            const jsx = parseJsxElement(i);
+            if (jsx && jsx.error) return jsx;
+            if (jsx) {
+              i = jsx.next;
+              lastChar = '>';
+              lastWord = '';
+              continue;
+            }
+          }
+        }
+        // 식별자 추적 (정규식/JSX 판별용)
+        if (/[A-Za-z_$]/.test(char)) {
+          let j = i;
+          while (j < n && /[A-Za-z0-9_$]/.test(content[j])) j++;
+          lastWord = content.slice(i, j);
+          lastChar = content[j - 1];
+          i = j;
+          continue;
+        }
+        // 공백은 직전 토큰 정보 유지
+        if (/\s/.test(char)) {
+          i++;
+          continue;
+        }
+
+        if (char in brackets) {
+          stack.push({ char, pos: i });
+          lastChar = char;
+          lastWord = '';
+          i++;
+          continue;
+        }
+
+        if (closing.has(char)) {
+          if (char === '}' && stopOnBrace && stack.length === 0) {
+            return { next: i + 1, error: null };
+          }
+          if (stack.length === 0) {
+            return fail(`위치 ${i}에서 열린 괄호 없이 닫힌 괄호 발견`);
+          }
+          const last = stack.pop();
+          if (brackets[last.char] !== char) {
+            return fail(`위치 ${i}에서 괄호 불일치: '${last.char}' vs '${char}'`);
+          }
+          lastChar = char;
+          lastWord = '';
+          i++;
+          continue;
+        }
+
+        lastChar = char;
+        lastWord = '';
+        i++;
+      }
+
+      if (stopOnBrace && stack.length === 0) {
+        return fail(`위치 ${start}에서 시작한 표현식이 닫히지 않음`);
+      }
+      if (stack.length > 0) {
+        const last = stack[stack.length - 1];
+        return fail(`${stack.length}개의 괄호가 닫히지 않음 (열린 위치: ${last.pos})`);
+      }
+      return { next: i, error: null };
+    }
+
+    const result = scanCode(0, false);
+    if (result.error) return result.error;
     return { isValid: true };
   }
 
@@ -319,15 +630,19 @@ export class CodeValidator {
   static extractFunctions(content) {
     const functions = [];
     
-    // 함수명 추출
+    // 함수 선언
     const functionMatches = content.match(/(?:function\s+|async\s+function\s+)(\w+)/g) || [];
-    const arrowFunctionMatches = content.match(/(\w+)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>/g) || [];
-    const methodMatches = content.match(/(\w+)\s*\([^)]*\)\s*\{/g) || [];
-    
     functionMatches.forEach(match => {
       const name = match.replace(/(?:async\s+)?function\s+/, '');
       if (name) functions.push(name);
     });
+
+    // 변수에 할당된 화살표 함수 / 함수 표현식
+    const assignmentRegex = /(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|\w+\s*=>)/g;
+    let match;
+    while ((match = assignmentRegex.exec(content)) !== null) {
+      functions.push(match[1]);
+    }
     
     return [...new Set(functions)]; // 중복 제거
   }

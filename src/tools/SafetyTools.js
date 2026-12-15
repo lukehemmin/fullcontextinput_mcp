@@ -1,3 +1,5 @@
+import { CodeValidator } from '../core/CodeValidator.js';
+
 /**
  * AI 코딩 안전을 위한 추가 도구들
  */
@@ -276,8 +278,8 @@ export class SafetyTools {
       });
     }
     
-    // 불완전한 코드 감지
-    if (newCode.includes('...') || newCode.includes('<truncated>')) {
+    // 불완전한 코드 감지 (스프레드 연산자 등 정상 코드 오탐 방지)
+    if (CodeValidator.looksTruncated(newCode)) {
       signals.push({
         level: 'critical',
         message: '코드가 잘린 것으로 보입니다'

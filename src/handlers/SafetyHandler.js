@@ -14,7 +14,7 @@ export class SafetyHandler {
     // 현재 작업 디렉토리에 백업 폴더 생성 (권한이 있는 경우)
     // 권한이 없으면 사용자 홈 디렉토리에 생성
     this.backupDir = this.getSafeBackupPath();
-    this.ensureBackupDir();
+    this.backupDirReady = false;
   }
 
   /**
@@ -24,33 +24,38 @@ export class SafetyHandler {
    * 3순위: 임시 디렉토리
    */
   getSafeBackupPath() {
-    
+    // 파일을 쓰지 않고 디렉토리 쓰기 권한만 확인 (부작용 방지)
+    const isWritableDir = (dir) => {
+      try {
+        if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
+        fs.accessSync(dir, fs.constants.W_OK);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+
+    // 작업 영역 제한이 설정된 경우 반드시 루트 내부에만 백업 폴더를 생성
+    // (루트가 쓰기 불가능하면 백업 생성 시점에 실패하고, 루트 밖으로 폴백하지 않음)
+    if (this.baseServer && this.baseServer.rootDir) {
+      return path.join(this.baseServer.rootDir, '.fullcontextmcp_backup');
+    }
+
     // 1순위: 현재 작업 디렉토리
-    const cwdBackup = path.join(process.cwd(), 'fullcontextmcp_backup');
-    try {
-      // 테스트용 파일 생성으로 쓰기 권한 확인
-      const testFile = path.join(process.cwd(), '.write_test_tmp');
-      fs.writeFileSync(testFile, 'test');
-      fs.unlinkSync(testFile);
-      return cwdBackup;
-    } catch (error) {
-      console.log(`⚠️ 현재 디렉토리에 쓰기 권한 없음: ${process.cwd()}`);
+    if (isWritableDir(process.cwd())) {
+      return path.join(process.cwd(), 'fullcontextmcp_backup');
     }
-    
+    console.error(`⚠️ 현재 디렉토리에 쓰기 권한 없음: ${process.cwd()}`);
+
     // 2순위: 사용자 홈 디렉토리
-    const homeBackup = path.join(os.homedir(), '.fullcontextmcp_backup');
-    try {
-      const testFile = path.join(os.homedir(), '.write_test_tmp');
-      fs.writeFileSync(testFile, 'test');
-      fs.unlinkSync(testFile);
-      return homeBackup;
-    } catch (error) {
-      console.log(`⚠️ 홈 디렉토리에 쓰기 권한 없음: ${os.homedir()}`);
+    if (isWritableDir(os.homedir())) {
+      return path.join(os.homedir(), '.fullcontextmcp_backup');
     }
-    
+    console.error(`⚠️ 홈 디렉토리에 쓰기 권한 없음: ${os.homedir()}`);
+
     // 3순위: 임시 디렉토리
     const tmpBackup = path.join(os.tmpdir(), 'fullcontextmcp_backup');
-    console.log(`📁 임시 디렉토리 사용: ${tmpBackup}`);
+    console.error(`📁 임시 디렉토리 사용: ${tmpBackup}`);
     return tmpBackup;
   }
 
@@ -58,14 +63,25 @@ export class SafetyHandler {
    * 백업 디렉토리 생성 보장 및 .gitignore 자동 등록
    */
   ensureBackupDir() {
-    if (!fs.existsSync(this.backupDir)) {
-      // 백업 디렉토리 생성
-      fs.mkdirSync(this.backupDir, { recursive: true });
-      console.log(`📁 백업 폴더 생성: ${this.backupDir}`);
-      
-      // .gitignore에 자동 추가
-      this.ensureGitIgnore();
+    if (this.backupDirReady) return;
+    let isDir = false;
+    try {
+      isDir = fs.statSync(this.backupDir).isDirectory();
+    } catch (error) {
+      isDir = false;
     }
+
+    if (!isDir) {
+      // 백업 디렉토리 생성 (실패 시 예외를 전파하여 쓰기 작업 중단)
+      fs.mkdirSync(this.backupDir, { recursive: true });
+      console.error(`📁 백업 폴더 생성: ${this.backupDir}`);
+      
+      // 프로젝트(cwd) 내부에 생성된 경우에만 .gitignore에 자동 추가
+      if (path.dirname(this.backupDir) === process.cwd()) {
+        this.ensureGitIgnore();
+      }
+    }
+    this.backupDirReady = true;
   }
 
   /**
@@ -97,7 +113,7 @@ export class SafetyHandler {
           backupFolderName + '\n';
         
         fs.writeFileSync(gitIgnorePath, newContent);
-        console.log(`📝 .gitignore에 백업 폴더 추가: ${backupFolderName}`);
+        console.error(`📝 .gitignore에 백업 폴더 추가: ${backupFolderName}`);
       }
       
     } catch (error) {
@@ -111,7 +127,9 @@ export class SafetyHandler {
    */
   async createSafetyBackup(filePath, reason = 'AI 코드 수정 전 안전 백업') {
     try {
-      await this.baseServer.checkRateLimit('createSafetyBackup');
+      filePath = this.baseServer.validatePath(filePath);
+      await this.baseServer.waitForRateLimit();
+      this.ensureBackupDir();
       
       if (!fs.existsSync(filePath)) {
         return {
@@ -123,8 +141,14 @@ export class SafetyHandler {
 
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const fileName = path.basename(filePath);
-      const backupFileName = `${fileName}.${timestamp}.backup`;
-      const backupPath = path.join(this.backupDir, backupFileName);
+      let backupFileName = `${fileName}.${timestamp}.backup`;
+      let backupPath = path.join(this.backupDir, backupFileName);
+      // 같은 밀리초 내 중복 백업 시 덮어쓰기 방지
+      let suffix = 1;
+      while (fs.existsSync(backupPath)) {
+        backupFileName = `${fileName}.${timestamp}-${suffix++}.backup`;
+        backupPath = path.join(this.backupDir, backupFileName);
+      }
 
       // 백업 생성
       const content = fs.readFileSync(filePath, 'utf8');
@@ -132,7 +156,7 @@ export class SafetyHandler {
 
       // 메타데이터 저장
       const metadata = {
-        originalPath: filePath,
+        originalPath: path.resolve(filePath),
         backupPath: backupPath,
         timestamp: new Date().toISOString(),
         reason: reason,
@@ -165,18 +189,80 @@ export class SafetyHandler {
   }
 
   /**
+   * 동기 백업 생성 (WriteHandler 등에서 수정 직전에 사용)
+   * @returns {string} 백업 파일 경로
+   */
+  createQuickBackup(filePath, reason = '파일 수정 전 자동 백업') {
+    this.ensureBackupDir();
+
+    const resolvedPath = path.resolve(filePath);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const fileName = path.basename(resolvedPath);
+    let backupPath = path.join(this.backupDir, `${fileName}.${timestamp}.backup`);
+    let suffix = 1;
+    while (fs.existsSync(backupPath)) {
+      backupPath = path.join(this.backupDir, `${fileName}.${timestamp}-${suffix++}.backup`);
+    }
+
+    fs.copyFileSync(resolvedPath, backupPath);
+
+    const content = fs.readFileSync(backupPath, 'utf8');
+    const metadata = {
+      originalPath: resolvedPath,
+      backupPath,
+      timestamp: new Date().toISOString(),
+      reason,
+      originalSize: content.length,
+      originalLines: content.split('\n').length
+    };
+    fs.writeFileSync(backupPath + '.meta', JSON.stringify(metadata, null, 2));
+
+    return backupPath;
+  }
+
+  /**
+   * 특정 파일에 해당하는 백업 파일 목록을 최신순으로 반환
+   * 메타데이터의 originalPath로 동일 파일명의 다른 디렉토리 백업을 구분
+   */
+  findBackupFiles(filePath) {
+    const resolvedPath = path.resolve(filePath);
+    const fileName = path.basename(filePath);
+
+    let entries;
+    try {
+      entries = fs.readdirSync(this.backupDir);
+    } catch (error) {
+      return [];
+    }
+
+    return entries
+      .filter(file => file.endsWith('.backup') && file.startsWith(fileName + '.'))
+      .map(file => path.join(this.backupDir, file))
+      .filter(backupFile => {
+        const metaPath = backupFile + '.meta';
+        if (!fs.existsSync(metaPath)) return true; // 메타데이터 없는 이전 백업은 파일명 기준으로 허용
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+          return !meta.originalPath || path.resolve(meta.originalPath) === resolvedPath;
+        } catch (error) {
+          return false;
+        }
+      })
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+  }
+
+  /**
    * 백업에서 복원
    */
   async restoreFromBackup(filePath, backupPath = null) {
     try {
-      await this.baseServer.checkRateLimit('restoreFromBackup');
+      filePath = this.baseServer.validatePath(filePath);
+      await this.baseServer.waitForRateLimit();
 
       // 백업 파일 찾기
       if (!backupPath) {
         const fileName = path.basename(filePath);
-        const backupFiles = fs.readdirSync(this.backupDir)
-          .filter(file => file.startsWith(fileName) && file.endsWith('.backup'))
-          .sort().reverse(); // 최신 백업 우선
+        const backupFiles = this.findBackupFiles(filePath);
 
         if (backupFiles.length === 0) {
           return {
@@ -186,7 +272,20 @@ export class SafetyHandler {
           };
         }
 
-        backupPath = path.join(this.backupDir, backupFiles[0]);
+        backupPath = backupFiles[0];
+      } else {
+        // 명시적으로 지정한 백업은 백업 디렉토리 내부의 파일만 허용
+        const resolvedBackupDir = path.resolve(this.backupDir);
+        const resolvedBackupPath = path.resolve(backupPath);
+        const relative = path.relative(resolvedBackupDir, resolvedBackupPath);
+        if (relative.startsWith('..') || path.isAbsolute(relative)) {
+          return {
+            success: false,
+            error: `백업 폴더 외부의 경로는 복원에 사용할 수 없습니다: ${backupPath}`,
+            availableBackups: this.listBackups(filePath)
+          };
+        }
+        backupPath = resolvedBackupPath;
       }
 
       if (!fs.existsSync(backupPath)) {
@@ -204,8 +303,11 @@ export class SafetyHandler {
         metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
       }
 
-      // 현재 파일 백업 (복원 전)
-      const preRestoreBackup = await this.createSafetyBackup(filePath, '복원 전 현재 상태');
+      // 현재 파일 백업 (복원 전, 파일이 존재하는 경우에만)
+      let preRestoreBackup = { backupPath: null };
+      if (fs.existsSync(filePath)) {
+        preRestoreBackup = await this.createSafetyBackup(filePath, '복원 전 현재 상태');
+      }
 
       // 백업에서 복원
       const backupContent = fs.readFileSync(backupPath, 'utf8');
@@ -241,7 +343,7 @@ export class SafetyHandler {
    */
   async analyzeCodeChanges(originalContent, newContent, filePath = '') {
     try {
-      await this.baseServer.checkRateLimit('analyzeCodeChanges');
+      await this.baseServer.waitForRateLimit();
 
       const analysis = {
         summary: {},
@@ -261,7 +363,9 @@ export class SafetyHandler {
         originalSize: originalContent.length,
         newSize: newContent.length,
         sizeDiff: newContent.length - originalContent.length,
-        changeRatio: Math.abs(newContent.length - originalContent.length) / originalContent.length
+        changeRatio: originalContent.length > 0
+          ? Math.abs(newContent.length - originalContent.length) / originalContent.length
+          : (newContent.length > 0 ? 1 : 0)
       };
 
       // 구조적 변화 분석
@@ -293,15 +397,38 @@ export class SafetyHandler {
    */
   async validateCodeIntegrity(codeContent, filePath, checkCompleteness = true) {
     try {
-      await this.baseServer.checkRateLimit('validateCodeIntegrity');
+      await this.baseServer.waitForRateLimit();
 
-      const validation = CodeValidator.validateCode(codeContent, filePath);
-      
+      const validation = {
+        isValid: true,
+        errors: [],
+        warnings: [],
+        suggestions: []
+      };
+
+      // 구문 검사 (괄호 매칭 등)
+      const syntaxCheck = CodeValidator.validateSyntax(codeContent, filePath);
+      if (!syntaxCheck.isValid) {
+        validation.isValid = false;
+        validation.errors.push(...syntaxCheck.errors);
+      }
+
+      // 완성도 검사
+      if (checkCompleteness) {
+        const completenessCheck = CodeValidator.validateCompleteness(codeContent);
+        if (!completenessCheck.isComplete) {
+          validation.isValid = false;
+          validation.errors.push(...completenessCheck.issues);
+        } else if (completenessCheck.issues.length > 0) {
+          validation.warnings.push(...completenessCheck.issues);
+        }
+      }
+
       return {
         success: true,
         validation: validation,
         message: this.formatValidationMessage(validation),
-        recommendations: validation.suggestions || []
+        recommendations: validation.suggestions
       };
 
     } catch (error) {
@@ -317,7 +444,8 @@ export class SafetyHandler {
    */
   async suggestSafeEditStrategy(filePath, editIntention, targetLines = '') {
     try {
-      await this.baseServer.checkRateLimit('suggestSafeEditStrategy');
+      filePath = this.baseServer.validatePath(filePath);
+      await this.baseServer.waitForRateLimit();
 
       if (!fs.existsSync(filePath)) {
         return {
@@ -352,7 +480,7 @@ export class SafetyHandler {
    */
   async getAISafetyGuidelines(operationType, filePath = '', complexityLevel = 'medium') {
     try {
-      await this.baseServer.checkRateLimit('getAISafetyGuidelines');
+      await this.baseServer.waitForRateLimit();
 
       const guidelines = {
         operationType: operationType,
@@ -382,7 +510,8 @@ export class SafetyHandler {
    */
   async checkPrerequisites(filePath, understandingSummary, proposedChanges) {
     try {
-      await this.baseServer.checkRateLimit('checkPrerequisites');
+      filePath = this.baseServer.validatePath(filePath);
+      await this.baseServer.waitForRateLimit();
 
       const checks = {
         fileExists: fs.existsSync(filePath),
@@ -421,15 +550,11 @@ export class SafetyHandler {
    */
   listBackups(filePath) {
     try {
-      const fileName = path.basename(filePath);
-      return fs.readdirSync(this.backupDir)
-        .filter(file => file.startsWith(fileName) && file.endsWith('.backup'))
-        .map(file => ({
-          name: file,
-          path: path.join(this.backupDir, file),
-          created: fs.statSync(path.join(this.backupDir, file)).mtime
-        }))
-        .sort((a, b) => b.created - a.created);
+      return this.findBackupFiles(filePath).map(backupFile => ({
+        name: path.basename(backupFile),
+        path: backupFile,
+        created: fs.statSync(backupFile).mtime
+      }));
     } catch (error) {
       return [];
     }
@@ -490,7 +615,7 @@ export class SafetyHandler {
     const risks = [];
     
     // 대량 삭제 감지
-    const sizeRatio = updated.length / original.length;
+    const sizeRatio = original.length > 0 ? updated.length / original.length : 1;
     if (sizeRatio < 0.7) {
       risks.push({
         level: 'high',
@@ -499,8 +624,8 @@ export class SafetyHandler {
       });
     }
 
-    // 코드 잘림 감지
-    if (updated.includes('...') || updated.includes('[truncated]')) {
+    // 코드 잘림 감지 (스프레드 연산자 등 정상 코드 오탐 방지)
+    if (CodeValidator.looksTruncated(updated)) {
       risks.push({
         level: 'critical',
         type: 'truncated_code',
@@ -706,7 +831,21 @@ export class SafetyHandler {
         '주변 코드와의 맥락을 고려하세요',
         '들여쓰기를 일치시키세요'
       ],
-      // ... 다른 타입들
+      function_add: [
+        '기존 함수/변수명과 충돌하지 않도록 확인하세요',
+        '함수의 위치(내보내기, 호출부)를 확인하세요',
+        '필요한 import가 있는지 확인하세요'
+      ],
+      bug_fix: [
+        '버그의 근본 원인을 파악하고 최소 범위로 수정하세요',
+        '수정 후 기존 동작이 유지되는지 확인하세요',
+        '엣지 케이스를 고려하세요'
+      ],
+      refactor: [
+        '외부 동작(API, export, 시그니처)을 변경하지 마세요',
+        '단계적으로 작게 나누어 리팩터링하세요',
+        '각 단계마다 테스트로 검증하세요'
+      ]
     };
     
     return guidelines[operationType] || [];
@@ -726,7 +865,21 @@ export class SafetyHandler {
         '함수 경계를 넘나들지 않는가?',
         '주변 코드와 호환되는가?'
       ],
-      // ... 다른 타입들
+      function_add: [
+        '함수 시그니처와 반환값이 명확한가?',
+        '필요한 import가 추가되었는가?',
+        '호출부/내보내기가 업데이트되었는가?'
+      ],
+      bug_fix: [
+        '근본 원인을 수정했는가?',
+        '관련된 다른 코드에 부작용은 없는가?',
+        '테스트로 검증했는가?'
+      ],
+      refactor: [
+        '외부 동작이 동일한가?',
+        '모든 기존 기능이 보존되었는가?',
+        '테스트가 모두 통과하는가?'
+      ]
     };
     
     return checklists[operationType] || [];
@@ -747,7 +900,9 @@ export class SafetyHandler {
     const tools = {
       complete_rewrite: ['create_safety_backup', 'validate_code_integrity'],
       diff_edit: ['analyze_code_changes', 'validate_code_integrity'],
-      // ... 다른 타입들
+      function_add: ['create_safety_backup', 'validate_code_integrity'],
+      bug_fix: ['create_safety_backup', 'analyze_code_changes', 'validate_code_integrity'],
+      refactor: ['create_safety_backup', 'analyze_code_changes', 'validate_code_integrity']
     };
     
     return tools[operationType] || [];
