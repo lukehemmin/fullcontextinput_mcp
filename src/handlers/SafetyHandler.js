@@ -35,8 +35,9 @@ export class SafetyHandler {
       }
     };
 
-    // 작업 영역 제한이 설정된 경우 해당 루트 내부에 백업 폴더 생성
-    if (this.baseServer && this.baseServer.rootDir && isWritableDir(this.baseServer.rootDir)) {
+    // 작업 영역 제한이 설정된 경우 반드시 루트 내부에만 백업 폴더를 생성
+    // (루트가 쓰기 불가능하면 백업 생성 시점에 실패하고, 루트 밖으로 폴백하지 않음)
+    if (this.baseServer && this.baseServer.rootDir) {
       return path.join(this.baseServer.rootDir, '.fullcontextmcp_backup');
     }
 
@@ -63,8 +64,15 @@ export class SafetyHandler {
    */
   ensureBackupDir() {
     if (this.backupDirReady) return;
-    if (!fs.existsSync(this.backupDir)) {
-      // 백업 디렉토리 생성
+    let isDir = false;
+    try {
+      isDir = fs.statSync(this.backupDir).isDirectory();
+    } catch (error) {
+      isDir = false;
+    }
+
+    if (!isDir) {
+      // 백업 디렉토리 생성 (실패 시 예외를 전파하여 쓰기 작업 중단)
       fs.mkdirSync(this.backupDir, { recursive: true });
       console.error(`📁 백업 폴더 생성: ${this.backupDir}`);
       

@@ -1,3 +1,4 @@
+import fs from 'fs';
 import path from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -42,13 +43,67 @@ export class BaseServer {
    * @param {string} inputPath - 검사할 경로
    * @returns {string} 원본 경로 (검증 통과 시)
    */
+  /**
+   * 심볼릭 링크와 상위 디렉토리 링크를 모두 해석한 실제 경로 계산
+   * 존재하지 않는 하위 경로는 가장 가까운 존재하는 상위 디렉토리 기준으로 해석
+   */
+  resolveRealPath(targetPath, depth = 0) {
+    if (depth > 40) {
+      throw new Error('심볼릭 링크가 너무 깊거나 순환합니다.');
+    }
+    const resolved = path.resolve(targetPath);
+    const tail = [];
+    let current = resolved;
+
+    let stat = null;
+    while (true) {
+      try {
+        stat = fs.lstatSync(current);
+        break;
+      } catch (error) {
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        tail.unshift(path.basename(current));
+        current = parent;
+      }
+    }
+
+    let realBase;
+    if (stat && stat.isSymbolicLink()) {
+      let linkTarget = null;
+      try {
+        linkTarget = fs.readlinkSync(current);
+      } catch (error) {
+        linkTarget = null;
+      }
+      if (linkTarget !== null) {
+        const absTarget = path.resolve(path.dirname(current), linkTarget);
+        realBase = this.resolveRealPath(absTarget, depth + 1);
+      } else {
+        realBase = current;
+      }
+    } else {
+      try {
+        realBase = fs.realpathSync(current);
+      } catch (error) {
+        realBase = current;
+      }
+    }
+
+    return tail.length > 0 ? path.join(realBase, ...tail) : realBase;
+  }
+
+  /**
+   * 경로가 허용된 작업 영역 내부인지 확인 (심볼릭 링크 해석 포함)
+   */
   validatePath(inputPath) {
     if (!this.rootDir) return inputPath;
     if (typeof inputPath !== 'string' || inputPath.trim() === '') {
       throw new Error('유효한 경로가 아닙니다.');
     }
-    const resolved = path.resolve(inputPath);
-    const relative = path.relative(this.rootDir, resolved);
+    const rootReal = this.resolveRealPath(this.rootDir);
+    const resolvedReal = this.resolveRealPath(inputPath);
+    const relative = path.relative(rootReal, resolvedReal);
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
       throw new Error(`허용된 작업 영역 밖의 경로입니다: ${inputPath} (허용 루트: ${this.rootDir})`);
     }
@@ -68,11 +123,13 @@ export class BaseServer {
       throw new Error(`상위 디렉토리 참조(..)는 허용되지 않습니다: ${pattern}`);
     }
     const fullPattern = path.isAbsolute(pattern) ? pattern : path.resolve(workspacePath, pattern);
-    // glob 매직 문자 이전까지의 경로를 검증
+    // glob 매직 문자 이전까지의 경로를 검증 (심볼릭 링크 해석 포함)
     const magicIndex = fullPattern.search(/[*?[\]{}()]/);
     const literalPrefix = magicIndex === -1 ? fullPattern : fullPattern.slice(0, magicIndex);
     const resolvedPrefix = path.resolve(literalPrefix || path.sep);
-    const relative = path.relative(this.rootDir, resolvedPrefix);
+    const rootReal = this.resolveRealPath(this.rootDir);
+    const prefixReal = this.resolveRealPath(resolvedPrefix);
+    const relative = path.relative(rootReal, prefixReal);
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
       throw new Error(`허용된 작업 영역 밖의 패턴입니다: ${pattern} (허용 루트: ${this.rootDir})`);
     }
