@@ -28,7 +28,7 @@ import { SafetyTools } from './tools/SafetyTools.js';
 export class FullContextInputMCPServer {
   constructor(options = {}) {
     // 베이스 서버 초기화
-    this.baseServer = new BaseServer('fullcontextinput_mcp', '1.2.5', options.rootDir || null);
+    this.baseServer = new BaseServer('fullcontextinput_mcp', '1.2.6', options.rootDir || null);
     
     // 핸들러 초기화
     this.fileHandler = new FileHandler(this.baseServer);
