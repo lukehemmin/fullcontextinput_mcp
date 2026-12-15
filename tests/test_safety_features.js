@@ -344,10 +344,13 @@ class SafetyFeaturesTester {
    */
   async callTool(toolName, args) {
     try {
-      const handler = this.server.baseServer.getServer().getRequestHandler({
-        method: 'tools/call',
-        params: { name: toolName, arguments: args }
-      });
+      const server = this.server.baseServer.getServer();
+      const handler = typeof server.getRequestHandler === 'function'
+        ? server.getRequestHandler({
+            method: 'tools/call',
+            params: { name: toolName, arguments: args }
+          })
+        : server._requestHandlers?.get('tools/call');
       
       if (!handler) {
         throw new Error(`Handler not found for tool: ${toolName}`);

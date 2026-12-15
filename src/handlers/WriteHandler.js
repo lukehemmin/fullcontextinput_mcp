@@ -7,8 +7,22 @@ import { CodeValidator } from '../core/CodeValidator.js';
  * 파일 쓰기 관련 기능을 담당하는 핸들러
  */
 export class WriteHandler {
-  constructor(baseServer) {
+  constructor(baseServer, safetyHandler = null) {
     this.baseServer = baseServer;
+    this.safetyHandler = safetyHandler;
+  }
+
+  /**
+   * 백업 생성 (SafetyHandler의 백업 폴더 사용, 원본 디렉토리 오염 방지)
+   */
+  createBackup(filePath, reason) {
+    if (this.safetyHandler) {
+      return this.safetyHandler.createQuickBackup(filePath, reason);
+    }
+    // 안전 핸들러가 없는 경우의 폴백
+    const backupPath = FileUtils.createBackupPath(filePath);
+    fs.copyFileSync(filePath, backupPath);
+    return backupPath;
   }
 
   /**
@@ -16,6 +30,7 @@ export class WriteHandler {
    */
   async writeFileComplete(filePath, content, encoding = 'utf8') {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       // Rate Limiting 대기
       await this.baseServer.waitForRateLimit();
       
@@ -40,10 +55,7 @@ export class WriteHandler {
       let originalExists = false;
       if (fs.existsSync(filePath)) {
         originalExists = true;
-        backupPath = FileUtils.createBackupPath(filePath);
-        
-        // 백업 생성
-        fs.copyFileSync(filePath, backupPath);
+        backupPath = this.createBackup(filePath, 'write_file_complete 이전 자동 백업');
       }
       
       // 새 파일 작성
@@ -106,6 +118,7 @@ ${lines.length > 10 ? `... (총 ${lineCount}줄)` : ''}
    */
   async writeFileDiff(filePath, startLine, endLine, newContent, createBackup = true) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       // Rate Limiting 대기
       await this.baseServer.waitForRateLimit();
       
@@ -140,8 +153,7 @@ ${lines.length > 10 ? `... (총 ${lineCount}줄)` : ''}
       // 백업 생성 (옵션)
       let backupPath = null;
       if (createBackup) {
-        backupPath = FileUtils.createBackupPath(filePath);
-        fs.copyFileSync(filePath, backupPath);
+        backupPath = this.createBackup(filePath, 'write_file_diff 이전 자동 백업');
       }
       
       // 새 내용 라인 분할
@@ -223,6 +235,7 @@ ${newContent.slice(0, 500)}${newContent.length > 500 ? '\n... (총 ' + newRangeL
    */
   async appendToFile(filePath, content, encoding = 'utf8') {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       await this.baseServer.waitForRateLimit();
       
       // 디렉토리가 없으면 생성
@@ -234,8 +247,10 @@ ${newContent.slice(0, 500)}${newContent.length > 500 ? '\n... (총 ' + newRangeL
         return await this.writeFileComplete(filePath, content, encoding);
       }
       
-      // 기존 파일에 내용 추가
-      fs.appendFileSync(filePath, '\n' + content, encoding);
+      // 기존 파일에 내용 추가 (파일이 개행으로 끝나지 않는 경우에만 구분 개행 삽입)
+      const existingContent = fs.readFileSync(filePath, encoding);
+      const separator = existingContent.length > 0 && !existingContent.endsWith('\n') ? '\n' : '';
+      fs.appendFileSync(filePath, separator + content, encoding);
       
       // 결과 정보
       const stats = fs.statSync(filePath);
@@ -278,6 +293,7 @@ ${content.slice(0, 500)}${content.length > 500 ? '\n... (총 ' + addedLines + '�
    */
   async deleteLines(filePath, startLine, endLine) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       await this.baseServer.waitForRateLimit();
       
       if (!fs.existsSync(filePath)) {
@@ -297,8 +313,7 @@ ${content.slice(0, 500)}${content.length > 500 ? '\n... (총 ' + addedLines + '�
       }
       
       // 백업 생성
-      const backupPath = FileUtils.createBackupPath(filePath);
-      fs.copyFileSync(filePath, backupPath);
+      const backupPath = this.createBackup(filePath, '라인 삭제 이전 자동 백업');
       
       // 라인 삭제 (0-based 인덱스로 변환)
       const modifiedLines = [

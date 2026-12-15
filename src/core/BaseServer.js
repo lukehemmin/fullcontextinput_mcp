@@ -1,3 +1,4 @@
+import path from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
@@ -6,7 +7,11 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
  * Rate Limiting, 캐시, 기본 서버 설정을 담당
  */
 export class BaseServer {
-  constructor(name = 'fullcontextinput_mcp', version = '1.1.0') {
+  constructor(name = 'fullcontextinput_mcp', version = '1.1.0', rootDir = null) {
+    // 작업 영역 제한 (선택): 지정 시 이 경로 밖의 파일 접근을 차단
+    const configuredRoot = rootDir || process.env.FULLCONTEXT_MCP_ROOT || null;
+    this.rootDir = configuredRoot ? path.resolve(configuredRoot) : null;
+
     // MCP 서버 초기화
     this.server = new Server({
       name,
@@ -21,6 +26,7 @@ export class BaseServer {
     // Rate Limiting 설정
     this.rateLimiter = {
       lastRequestTime: 0,
+      nextAllowedTime: 0,
       minDelay: 1000, // 최소 1초 대기
       requestCount: 0,
       resetTime: Date.now() + 60000 // 1분마다 리셋
@@ -29,6 +35,47 @@ export class BaseServer {
     // 파일 캐시 (중복 요청 방지)
     this.fileCache = new Map();
     this.cacheTimeout = 30000; // 30초 캐시
+  }
+
+  /**
+   * 경로가 허용된 작업 영역 내부인지 확인
+   * @param {string} inputPath - 검사할 경로
+   * @returns {string} 원본 경로 (검증 통과 시)
+   */
+  validatePath(inputPath) {
+    if (!this.rootDir) return inputPath;
+    if (typeof inputPath !== 'string' || inputPath.trim() === '') {
+      throw new Error('유효한 경로가 아닙니다.');
+    }
+    const resolved = path.resolve(inputPath);
+    const relative = path.relative(this.rootDir, resolved);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error(`허용된 작업 영역 밖의 경로입니다: ${inputPath} (허용 루트: ${this.rootDir})`);
+    }
+    return inputPath;
+  }
+
+  /**
+   * glob 패턴이 허용된 작업 영역 내부를 가리키는지 확인
+   */
+  validateGlobPattern(pattern, workspacePath = '.') {
+    if (!this.rootDir) return;
+    if (typeof pattern !== 'string' || pattern.trim() === '') {
+      throw new Error('유효한 패턴이 아닙니다.');
+    }
+    const segments = pattern.split(/[\\/]+/);
+    if (segments.includes('..')) {
+      throw new Error(`상위 디렉토리 참조(..)는 허용되지 않습니다: ${pattern}`);
+    }
+    const fullPattern = path.isAbsolute(pattern) ? pattern : path.resolve(workspacePath, pattern);
+    // glob 매직 문자 이전까지의 경로를 검증
+    const magicIndex = fullPattern.search(/[*?[\]{}()]/);
+    const literalPrefix = magicIndex === -1 ? fullPattern : fullPattern.slice(0, magicIndex);
+    const resolvedPrefix = path.resolve(literalPrefix || path.sep);
+    const relative = path.relative(this.rootDir, resolvedPrefix);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error(`허용된 작업 영역 밖의 패턴입니다: ${pattern} (허용 루트: ${this.rootDir})`);
+    }
   }
 
   /**
@@ -47,24 +94,24 @@ export class BaseServer {
     // 요청 수 증가
     this.rateLimiter.requestCount++;
     
-    // 최소 대기 시간 계산
-    const timeSinceLastRequest = now - this.rateLimiter.lastRequestTime;
-    let delayNeeded = this.rateLimiter.minDelay - timeSinceLastRequest;
-    
-    // 요청이 많을수록 더 오래 대기
+    // 요청이 많을수록 최소 간격이 길어짐
+    let minDelay = this.rateLimiter.minDelay;
     if (this.rateLimiter.requestCount > 10) {
-      delayNeeded = Math.max(delayNeeded, 2000); // 2초 대기
+      minDelay = 2000; // 2초 간격
     } else if (this.rateLimiter.requestCount > 5) {
-      delayNeeded = Math.max(delayNeeded, 1500); // 1.5초 대기
+      minDelay = 1500; // 1.5초 간격
     }
+    
+    // 동시 요청에서도 제한이 유지되도록 다음 허용 시각을 미리 예약
+    const scheduledTime = Math.max(now, this.rateLimiter.nextAllowedTime);
+    const delayNeeded = scheduledTime - now;
+    this.rateLimiter.nextAllowedTime = scheduledTime + minDelay;
+    this.rateLimiter.lastRequestTime = scheduledTime;
     
     // 대기 시간이 있으면 대기
     if (delayNeeded > 0) {
       await new Promise(resolve => setTimeout(resolve, delayNeeded));
     }
-    
-    // 마지막 요청 시간 업데이트
-    this.rateLimiter.lastRequestTime = Date.now();
   }
 
   /**
@@ -73,12 +120,13 @@ export class BaseServer {
    * @returns {Object|null} 캐시된 내용 또는 null
    */
   getCachedFile(filePath) {
-    const cached = this.fileCache.get(filePath);
+    const cacheKey = path.resolve(filePath);
+    const cached = this.fileCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < this.cacheTimeout) {
       return cached.data;
     }
     if (cached) {
-      this.fileCache.delete(filePath); // 만료된 캐시 삭제
+      this.fileCache.delete(cacheKey); // 만료된 캐시 삭제
     }
     return null;
   }
@@ -89,13 +137,17 @@ export class BaseServer {
    * @param {Object} data - 저장할 데이터
    */
   setCachedFile(filePath, data) {
+    const cacheKey = path.resolve(filePath);
+    if (this.fileCache.has(cacheKey)) {
+      this.fileCache.delete(cacheKey); // LRU 갱신
+    }
     // 캐시 크기 제한 (100개)
     if (this.fileCache.size >= 100) {
       const oldestKey = this.fileCache.keys().next().value;
       this.fileCache.delete(oldestKey);
     }
     
-    this.fileCache.set(filePath, {
+    this.fileCache.set(cacheKey, {
       data,
       timestamp: Date.now()
     });
@@ -106,7 +158,7 @@ export class BaseServer {
    * @param {string} filePath - 파일 경로
    */
   invalidateCache(filePath) {
-    this.fileCache.delete(filePath);
+    this.fileCache.delete(path.resolve(filePath));
   }
 
   /**
@@ -122,7 +174,7 @@ export class BaseServer {
   async run() {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
-    console.error(`${this.server.name} MCP 서버가 시작되었습니다.`);
+    console.error(`fullcontextinput_mcp MCP 서버가 시작되었습니다.`);
   }
 
   /**

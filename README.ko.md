@@ -64,7 +64,7 @@ AI 코딩 도구에 다음과 같이 요청해 보세요.
 | 파일 검색 및 메타데이터 확인 | `find_files`, `get_file_info`, `read_directory_structure` |
 | 파일 전체, 특정 줄 범위 또는 청크 읽기 | `read_file_content`, `read_file_lines`, `read_file_chunk`, `read_file_smart` |
 | 하위 디렉토리까지 소스 파일 읽기 | `read_directory_context` |
-| 파일 생성·덮어쓰기 또는 특정 줄 범위 교체 | `write_file_complete`, `write_file_diff` |
+| 파일 생성·추가·덮어쓰기 또는 특정 줄 범위 교체·삭제 | `write_file_complete`, `write_file_diff`, `append_to_file`, `delete_lines` |
 | 백업 생성 및 복원 | `create_safety_backup`, `restore_from_backup` |
 | 변경 사항 분석 및 파일 무결성 검증 | `analyze_code_changes`, `validate_code_integrity` |
 | 수정 전략 수립 및 사전 조건 확인 | `suggest_safe_edit_strategy`, `get_ai_safety_guidelines`, `check_prerequisites` |
@@ -105,6 +105,11 @@ AI 코딩 도구에 다음과 같이 요청해 보세요.
 - **변경 검토 및 복구:** `analyze_code_changes`와 `validate_code_integrity`로 변경 내용과 파일 무결성을 검토할 수 있습니다. 백업을 직접 만들거나 복구하려면 `create_safety_backup`과 `restore_from_backup`을 사용하세요.
 
 기존 파일을 수정하기 전에는 대상 줄을 먼저 읽어서 현재 파일의 줄 번호와 맞는지 확인하세요. 상대 경로로 파일을 찾지 못하면 절대 경로를 쓰거나, 도구가 지원하는 경우 `workspace_path`를 지정하세요.
+- **내용 추가 및 줄 삭제:** `append_to_file`은 `file_path` 끝에 `content`를 추가하고(파일이 없으면 생성), `delete_lines`는 `start_line`–`end_line`(양 끝 포함) 범위를 삭제합니다. 두 도구 모두 수정 전에 백업합니다.
+
+### 작업 영역 제한
+
+기본적으로 서버는 프로세스 사용자가 접근할 수 있는 모든 경로를 읽고 쓸 수 있습니다. 특정 디렉토리 트리 안으로 모든 도구를 제한하려면 `FULLCONTEXT_MCP_ROOT` 환경 변수를 설정하거나 서버 실행 시 `--root <path>`(`--root=<path>`)를 전달하세요. 루트 밖의 경로와 glob 패턴은 거부되며, 백업은 `<root>/.fullcontextmcp_backup`에 저장됩니다.
 
 ## 로컬 개발
 

@@ -15,6 +15,7 @@ export class AnalysisHandler {
    */
   async analyzePromptForFiles(userPrompt, workspacePath) {
     try {
+      workspacePath = this.baseServer.validatePath(workspacePath);
       const analysis = {
         detected_files: [],
         detected_directories: [],
@@ -93,6 +94,7 @@ export class AnalysisHandler {
    */
   async extractFileContent(prompt, workspacePath = '.') {
     try {
+      workspacePath = this.baseServer.validatePath(workspacePath);
       await this.baseServer.waitForRateLimit();
       
       // 파일 패턴 추출
@@ -102,15 +104,32 @@ export class AnalysisHandler {
       const foundFiles = [];
       const foundDirectories = [];
       const results = [];
+      const seenFiles = new Set();
       
-      // 파일 패턴으로 파일 찾기
+      // 파일 패턴으로 파일 찾기 (중복 제거)
       for (const pattern of filePatterns) {
-        const matchingFiles = await this.findMatchingFiles(pattern, workspacePath);
-        foundFiles.push(...matchingFiles);
+        let matchingFiles;
+        try {
+          matchingFiles = await this.findMatchingFiles(pattern, workspacePath);
+        } catch (error) {
+          continue; // 허용 영역 밖 등 유효하지 않은 패턴 무시
+        }
+        for (const file of matchingFiles) {
+          const resolved = path.resolve(file);
+          if (!seenFiles.has(resolved)) {
+            seenFiles.add(resolved);
+            foundFiles.push(file);
+          }
+        }
       }
       
       // 디렉토리 패턴으로 디렉토리 찾기
       for (const pattern of directoryPatterns) {
+        try {
+          this.baseServer.validatePath(path.resolve(workspacePath, pattern));
+        } catch (error) {
+          continue; // 허용 영역 밖 패턴 무시
+        }
         const fullPath = path.resolve(workspacePath, pattern);
         if (fs.existsSync(fullPath) && fs.statSync(fullPath).isDirectory()) {
           foundDirectories.push(fullPath);
@@ -188,6 +207,8 @@ export class AnalysisHandler {
       let match;
       while ((match = regex.exec(prompt)) !== null) {
         const filePath = match[1];
+        // 버전 번호(1.2.3) 등 파일이 아닌 패턴 제외
+        if (/^\d+(\.\d+)+$/.test(filePath)) continue;
         if (!patterns.includes(filePath)) {
           patterns.push(filePath);
         }
@@ -236,16 +257,25 @@ export class AnalysisHandler {
    * 파일 패턴으로 실제 파일 찾기
    */
   async findMatchingFiles(pattern, workspacePath) {
-    const fullPattern = path.join(workspacePath, pattern);
+    this.baseServer.validateGlobPattern(pattern, workspacePath);
+    const fullPattern = path.isAbsolute(pattern) ? pattern : path.join(workspacePath, pattern);
     
     try {
       const files = await glob(fullPattern, {
         ignore: ['node_modules/**', '.git/**', 'dist/**', 'build/**'],
         absolute: true
       });
-      return files;
+      return files.filter(file => {
+        try {
+          this.baseServer.validatePath(file);
+          return true;
+        } catch (error) {
+          return false;
+        }
+      });
     } catch (error) {
       // 정확한 파일 경로인 경우 직접 확인
+      this.baseServer.validatePath(path.resolve(workspacePath, pattern));
       const fullPath = path.resolve(workspacePath, pattern);
       if (fs.existsSync(fullPath)) {
         return [fullPath];
@@ -258,6 +288,12 @@ export class AnalysisHandler {
    * 파일 패턴 찾기 - 와일드카드 지원
    */
   async findFiles(pattern, workspacePath) {
+    // 경로/패턴 검증 오류는 호출자에게 그대로 전달
+    if (workspacePath) {
+      workspacePath = this.baseServer.validatePath(workspacePath);
+    }
+    this.baseServer.validateGlobPattern(pattern, workspacePath || '.');
+
     try {
       const searchPath = path.isAbsolute(pattern) ? pattern : path.join(workspacePath, pattern);
       
@@ -267,9 +303,17 @@ export class AnalysisHandler {
           ignore: ['node_modules/**', '.git/**', 'dist/**', 'build/**', '.next/**'],
           absolute: true
         });
-        return files.filter(file => fs.statSync(file).isFile());
+        return files.filter(file => {
+          try {
+            this.baseServer.validatePath(file);
+            return fs.statSync(file).isFile();
+          } catch (error) {
+            return false;
+          }
+        });
       } else {
         // 정확한 경로
+        this.baseServer.validatePath(searchPath);
         if (fs.existsSync(searchPath) && fs.statSync(searchPath).isFile()) {
           return [searchPath];
         }

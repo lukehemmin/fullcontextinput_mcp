@@ -15,13 +15,14 @@ export class FileHandler {
    */
   async readFileContent(filePath) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       // Rate Limiting 대기
       await this.baseServer.waitForRateLimit();
       
       // 캐시 확인
       const cached = this.baseServer.getCachedFile(filePath);
       if (cached) {
-        console.log(`캐시된 파일 사용: ${filePath}`);
+        console.error(`캐시된 파일 사용: ${filePath}`);
         return cached;
       }
       
@@ -37,7 +38,7 @@ export class FileHandler {
       if (stats.size > 20480) { // 20KB 초과
         // 매우 큰 파일: 바로 200줄씩 분할 제공
         const first200Lines = lines.slice(0, 200);
-        const remainingLines = totalLines - 200;
+        const remainingLines = Math.max(0, totalLines - first200Lines.length);
         
         result = {
           content: [
@@ -51,14 +52,14 @@ export class FileHandler {
 🤖 지능형 대용량 파일 읽기 모드
 파일이 ${sizeKB}KB로 커서 200줄씩 자동 분할하여 제공합니다.
 
-=== 1-200줄 (${remainingLines}줄 더 남음) ===
+=== 1-${first200Lines.length}줄${remainingLines > 0 ? ` (${remainingLines}줄 더 남음)` : ''} ===
 ${first200Lines.join('\n')}
-=== 첫 200줄 완료 ===
+=== ${Math.min(200, totalLines)}줄 완료 ===
 
 💡 다음 청크를 읽으려면:
-- read_file_chunk("${filePath}", chunk_number=1) // 201-400줄
+${remainingLines > 0 ? `- read_file_chunk("${filePath}", chunk_number=1) // 201-400줄
 - read_file_chunk("${filePath}", chunk_number=2) // 401-600줄
-...총 ${Math.ceil(totalLines/200)}개 청크
+...총 ${Math.ceil(totalLines/200)}개 청크` : '- 파일의 모든 줄을 읽었습니다.'}
 
 🔍 또는 특정 라인만:
 - read_file_lines("${filePath}", start_line=201, end_line=400)
@@ -129,6 +130,7 @@ ${lines.join('\n')}
    */
   async getFileInfo(filePath) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       await this.baseServer.waitForRateLimit();
       
       const stats = fs.statSync(filePath);
@@ -184,7 +186,17 @@ ${recommendedAction}`
    */
   async readFileChunk(filePath, linesPerChunk = 200, chunkNumber = 0) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       await this.baseServer.waitForRateLimit();
+
+      linesPerChunk = Number(linesPerChunk);
+      chunkNumber = Number(chunkNumber);
+      if (!Number.isInteger(linesPerChunk) || linesPerChunk < 1) {
+        throw new Error(`lines_per_chunk는 1 이상의 정수여야 합니다: ${linesPerChunk}`);
+      }
+      if (!Number.isInteger(chunkNumber) || chunkNumber < 0) {
+        throw new Error(`chunk_number는 0 이상의 정수여야 합니다: ${chunkNumber}`);
+      }
       
       const stats = fs.statSync(filePath);
       const content = fs.readFileSync(filePath, 'utf8');
@@ -234,6 +246,7 @@ ${chunkNumber + 1 < totalChunks ?
    */
   async readFileLines(filePath, startLine = 1, endLine = null, maxLines = 100) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       await this.baseServer.waitForRateLimit();
       
       const stats = fs.statSync(filePath);
@@ -241,14 +254,26 @@ ${chunkNumber + 1 < totalChunks ?
       const lines = content.split('\n');
       const totalLines = lines.length;
       
+      startLine = Number(startLine);
+      maxLines = Number(maxLines);
+
       // 라인 번호 유효성 검사
+      if (!Number.isInteger(startLine)) {
+        throw new Error(`시작 라인은 정수여야 합니다: ${startLine}`);
+      }
+      if (!Number.isInteger(maxLines) || maxLines < 1) {
+        throw new Error(`max_lines는 1 이상의 정수여야 합니다: ${maxLines}`);
+      }
       if (startLine < 1) startLine = 1;
       if (startLine > totalLines) {
         throw new Error(`시작 라인이 파일 라인 수를 초과했습니다. 파일 총 라인 수: ${totalLines}`);
       }
-      
+      if (endLine !== null && endLine !== undefined && Number(endLine) < startLine) {
+        throw new Error(`끝 라인(${endLine})이 시작 라인(${startLine})보다 작습니다.`);
+      }
+
       // 끝 라인 계산
-      let actualEndLine = endLine || Math.min(startLine + maxLines - 1, totalLines);
+      let actualEndLine = endLine ? Math.min(Number(endLine), totalLines) : Math.min(startLine + maxLines - 1, totalLines);
       actualEndLine = Math.min(actualEndLine, totalLines);
       
       // maxLines 제한 적용
@@ -289,7 +314,17 @@ ${actualEndLine < totalLines ? `- read_file_lines("${filePath}", ${actualEndLine
    */
   async readFileSmart(filePath, chunkNumber = 0, linesPerChunk = 200) {
     try {
+      filePath = this.baseServer.validatePath(filePath);
       await this.baseServer.waitForRateLimit();
+
+      chunkNumber = Number(chunkNumber);
+      linesPerChunk = Number(linesPerChunk);
+      if (!Number.isInteger(linesPerChunk) || linesPerChunk < 1) {
+        throw new Error(`lines_per_chunk는 1 이상의 정수여야 합니다: ${linesPerChunk}`);
+      }
+      if (!Number.isInteger(chunkNumber) || chunkNumber < 0) {
+        throw new Error(`chunk_number는 0 이상의 정수여야 합니다: ${chunkNumber}`);
+      }
       
       const stats = fs.statSync(filePath);
       const content = fs.readFileSync(filePath, 'utf8');

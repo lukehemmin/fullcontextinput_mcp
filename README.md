@@ -64,7 +64,7 @@ Ask your assistant:
 | Search for files or inspect metadata | `find_files`, `get_file_info`, `read_directory_structure` |
 | Read a file in full, by line range, or in chunks | `read_file_content`, `read_file_lines`, `read_file_chunk`, `read_file_smart` |
 | Read source files recursively from a directory | `read_directory_context` |
-| Create or overwrite a file, or replace a line range | `write_file_complete`, `write_file_diff` |
+| Create, append, replace, or delete a file or line range | `write_file_complete`, `write_file_diff`, `append_to_file`, `delete_lines` |
 | Create and restore backups | `create_safety_backup`, `restore_from_backup` |
 | Review changes and check file integrity | `analyze_code_changes`, `validate_code_integrity` |
 | Plan an edit and check prerequisites | `suggest_safe_edit_strategy`, `get_ai_safety_guidelines`, `check_prerequisites` |
@@ -105,6 +105,11 @@ To find files by glob, pass both `pattern` (such as `src/**/*.ts`) and `workspac
 - **Review or recover:** use `analyze_code_changes` and `validate_code_integrity` to review an edit, or `create_safety_backup` and `restore_from_backup` to manage backups explicitly.
 
 For an existing file, read the target lines before editing so the range matches the current version. If a relative path does not resolve, pass an absolute path or supply `workspace_path` where the tool accepts it.
+- **Append or delete lines:** `append_to_file` adds `content` to the end of `file_path` (creating it if missing). `delete_lines` removes the inclusive `start_line`–`end_line` range. Both back up the file first.
+
+### Restricting access to a workspace
+
+By default the server can read and write any path the process user can access. To limit every tool to a single directory tree, set the `FULLCONTEXT_MCP_ROOT` environment variable or pass `--root <path>` (or `--root=<path>`) when starting the server. Paths and glob patterns outside that root are rejected, and backups are stored in `<root>/.fullcontextmcp_backup`.
 
 ## Develop locally
 
